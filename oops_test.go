@@ -11,10 +11,17 @@ import (
 	"github.com/yylego/restyoops"
 )
 
+// TestKind_String prints a kind as its own name.
+// TestKind_String 检查分类按自身名称打印。
+func TestKind_String(t *testing.T) {
+	require.Equal(t, "THROTTLE", restyoops.KindThrottle.String())
+	require.Equal(t, "kind=UPSTREAM", fmt.Sprintf("kind=%s", restyoops.KindUpstream))
+}
+
 // TestOops_ErrorInterface checks error assignment and errors.As.
 //
 // TestOops_ErrorInterface 验证 error 接口赋值和 errors.As。
-// 旧的写法要求调用方在惯常的 "err != nil" 之外再查一次 "oops != nil"，
+// 旧的写法要求调用方除惯常的 "err != nil" 检查外再查一次 "oops != nil"，
 // 这意味着本包发现的故障无法走通任何一条普通的错误链路
 func TestOops_ErrorInterface(t *testing.T) {
 	var cause error = restyoops.NewOops(restyoops.KindBlock, errors.New("captcha"), restyoops.Abort())

@@ -13,18 +13,19 @@ import (
 
 // defaultDetective holds default rules shared across package functions.
 // defaultDetective 保存包级函数共用的默认策略。
-var defaultDetective = NewDetective()
+var defaultDetective = newDetective()
 
 // Setup configures a Resty client with default rules and supplied options.
-// It returns the same client, so it can wrap a client while the client is being built
+// It returns the same client on success, else nil and a configuration error, leaving the client untouched.
 //
 // Setup 把默认策略装到 resty 客户端上，附带给出的调整项
-// 它返回同一个客户端，因此可以在构建客户端的过程中顺手包住它
-func Setup(client *resty.Client, options ...Option) *resty.Client {
-	if len(options) == 0 {
-		return defaultDetective.Setup(client)
+// 成功时返回同一个客户端；配置不合法时返回 nil 和错误，客户端保持原样。
+func Setup(client *resty.Client, options ...Option) (*resty.Client, error) {
+	detective, err := NewDetective(options...)
+	if err != nil {
+		return nil, err
 	}
-	return NewDetective(options...).Setup(client)
+	return detective.Setup(client), nil
 }
 
 // Detect classifies an attempt with default rules; nil denotes no fault.
@@ -45,5 +46,5 @@ func WaitTimeOf(oops *Oops) (time.Duration, bool) {
 	if oops == nil {
 		return 0, false
 	}
-	return oops.WaitTime, oops.fixedWait
+	return oops.WaitTime, oops.waitStated()
 }

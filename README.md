@@ -65,7 +65,11 @@ import (
 )
 
 func main() {
-    client := restyoops.Setup(resty.New())
+    client, err := restyoops.Setup(resty.New())
+    if err != nil {
+        fmt.Println(err)
+        return
+    }
 
     resp, err := client.R().Get("https://api.example.com/data")
     if err != nil {
@@ -82,6 +86,8 @@ func main() {
 
 Invoke `Setup` once before using the client. It configures counts, waits and response checks. The `RetryAfter` callback enforces the verdict and wait budget even if a separate condition accepts; do not replace it. Status faults return `*Oops`; transport faults can retain Resty's errors. Use `Detect(resp, err)` to inspect both. A condition that requests a repeat on success triggers a conflict error. Resty skips `RetryAfter` without a response object, so avoid mixing conditions.
 
+With `SetDoNotParseResponse`, Resty skips response checks, so `WithFaultAsOops` cannot turn status faults into errors; use `Detect(resp, err)` or `resp.IsError()` to check streamed responses. Each new attempt closes the preceding response stream. The returned stream remains open; close it once done.
+
 ## Default Rules
 
 **Transport faults**
@@ -89,6 +95,7 @@ Invoke `Setup` once before using the client. It configures counts, waits and res
 | Fault                                                    | Kind           | Send again | Reason                                |
 | -------------------------------------------------------- | -------------- | ---------- | ------------------------------------- |
 | Connection refused, reset, unreachable                   | `KindNetwork`  | yes        | Connection faults can be transient    |
+| Truncated response (`io.ErrUnexpectedEOF`)               | `KindNetwork`  | yes        | A subsequent response can be complete |
 | Attempt timeout, request context not known to have ended | `KindNetwork`  | yes        | Subject to the business time budget   |
 | Canceled / expired request context                       | `KindCanceled` | no         | The same context cannot make progress |
 | DNS reports a missing name                               | `KindRequest`  | no         | Correct the hostname                  |
@@ -107,24 +114,30 @@ Invoke `Setup` once before using the client. It configures counts, waits and res
 | Remaining 4xx       | `KindClient`   | no                                     |
 | below 400           | —              | not a fault, `Detect` returns nil      |
 
-**Request methods.** Defaults permit repeats with `GET HEAD OPTIONS TRACE PUT DELETE`. Methods outside this set do not repeat even on `429`. Use `WithRepeatMethods` to replace the set based on the endpoint's contract. Missing request metadata leaves method checks to business code.
+**Request methods.** Defaults permit repeats with `GET HEAD OPTIONS TRACE PUT DELETE`. Methods outside this set do not repeat even on `429`. Use `WithRepeatMethods` to replace the set based on the endpoint's contract. Missing request metadata leaves method checks to business code. Streaming request bodies (`io.Reader`) are not retried.
 
 **Custom checks.** `KindBlock` (captcha, WAF, login redirect), `KindBusiness` (a fault code inside a 200) and `KindParse` need endpoint-specific knowledge. Built-in detection does not produce them. `Kind` also accepts custom values.
 
 ## Configuration
 
+`NewDetective` and `Setup` return an error with a nil result when `repeats < 0`, `waitTime < 0`, or `maxWaitTime < waitTime`. Errors include the invalid values; check them before use. `Detective.Setup` returns no error, since `NewDetective` has checked the rules.
+
 ```go
-client := restyoops.Setup(resty.New(),
-    restyoops.WithAttempts(3),                          // repeats following the first attempt
+client, err := restyoops.Setup(resty.New(),
+    restyoops.WithRepeats(3),                           // repeats following the first attempt
     restyoops.WithWaitTime(100*time.Millisecond, 30*time.Second),
     restyoops.WithStatus(403, restyoops.Again(5*time.Second)),
     restyoops.WithKind(restyoops.KindUpstream, restyoops.Abort()),
     restyoops.WithRepeatMethods("GET", "HEAD", "POST"),
     restyoops.WithFaultAsOops(false),                   // preserve Resty's nil error on HTTP faults
 )
+if err != nil {
+    fmt.Println(err)
+    return
+}
 ```
 
-`Again()` uses Resty's backoff, `Again(d)` states a fixed wait, and `Abort()` stops repeats. A valid `Retry-After` can increase the fixed wait; Resty also applies the minimum wait. When a stated wait exceeds the `WithWaitTime` maximum, `Setup` stops repeats. `Detect` preserves the wait so business code can reschedule the operation.
+`Again()` uses Resty's backoff, `Again(d)` states a fixed wait, and `Abort()` stops repeats. A valid `Retry-After` can increase the fixed wait; Resty also applies the minimum wait. When a stated wait exceeds the `WithWaitTime` maximum, `Setup` stops repeats. `Detect` preserves the wait so business code can reschedule the operation; waits beyond the range of `time.Duration` saturate at its maximum.
 
 Cancellation / an ended request context stops the operation first. Precedence then follows: existing `*Oops`, custom check, status rule, kind rule, default decision. New verdicts also respect method restrictions and endpoint waits.
 
@@ -135,7 +148,7 @@ Cancellation / an ended request context stops the operation first. Precedence th
 A check receives the response and cause. The response can be absent / incomplete. A nil result proceeds to the next check; built-in detection runs if no check reports a fault.
 
 ```go
-client := restyoops.Setup(resty.New(),
+client, err := restyoops.Setup(resty.New(),
     restyoops.WithCheck(func(resp *resty.Response, cause error) *restyoops.Oops {
         if resp == nil || !bytes.Contains(resp.Body(), []byte("captcha")) {
             return nil
@@ -144,6 +157,10 @@ client := restyoops.Setup(resty.New(),
             errors.New("captcha page served"), restyoops.Abort())
     }),
 )
+if err != nil {
+    fmt.Println(err)
+    return
+}
 ```
 
 ## Classification Without Automatic Repeats
@@ -240,13 +257,3 @@ Welcome to contribute to this project via submitting merge requests and reportin
 **Have Fun Coding with this package!** 🎉🎉🎉
 
 <!-- TEMPLATE (EN) CLOSE: STANDARD PROJECT FOOTER -->
-
----
-
-<!-- TEMPLATE (EN) BEGIN: GITHUB STARS -->
-
-## GitHub Stars
-
-[![Stargazers](https://starchart.cc/yylego/restyoops.svg?variant=adaptive)](https://starchart.cc/yylego/restyoops)
-
-<!-- TEMPLATE (EN) CLOSE: GITHUB STARS -->

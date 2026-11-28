@@ -27,7 +27,7 @@ Oops! 判断一次失败的 resty 请求是否值得再发一次。
 
 ## 职责与使用场景
 
-Resty 提供重试循环、退避算法和尝试计数。本包补充故障分类与重试规则。
+Resty 提供重试循环、退避算法和尝试计数。restyoops 补充故障分类与重试规则。
 
 以下列出 Resty v2.17.2 的内置行为：
 
@@ -65,7 +65,11 @@ import (
 )
 
 func main() {
-    client := restyoops.Setup(resty.New())
+    client, err := restyoops.Setup(resty.New())
+    if err != nil {
+        fmt.Println(err)
+        return
+    }
 
     resp, err := client.R().Get("https://api.example.com/data")
     if err != nil {
@@ -80,7 +84,9 @@ func main() {
 }
 ```
 
-`Setup` 在使用 client 前安装一次，设置重试次数、等待和响应检查。其他条件即使放行，本包仍在 `RetryAfter` 阶段检查分类和等待预算；不要再覆盖该回调。状态码故障返回 `*Oops`；传输错误可能仍是 Resty 的原始错误，统一分类可以使用 `Detect(resp, err)`。如果其他条件要求重发成功响应，本包会返回冲突错误并停止。Resty 在没有响应对象时不会调用 `RetryAfter`，因此仍不建议混用额外重试条件。
+`Setup` 在使用 client 前安装一次，设置重试次数、等待和响应检查。其他条件即使放行，restyoops 仍在 `RetryAfter` 阶段检查分类和等待预算；不要再覆盖该回调。状态码故障返回 `*Oops`；传输错误可能仍是 Resty 的原始错误，统一分类可以使用 `Detect(resp, err)`。如果其他条件要求重发成功响应，restyoops 会返回冲突错误并停止。Resty 在没有响应对象时不会调用 `RetryAfter`，因此仍不建议混用额外重试条件。
+
+使用 `SetDoNotParseResponse` 时，Resty 跳过响应检查，`WithFaultAsOops` 因此不会将状态码故障转成错误；流式模式下需自行用 `Detect(resp, err)` 或 `resp.IsError()` 判断故障。下一次尝试开始时才关闭上一次的响应流；返回给调用方的响应流保持打开，由调用方使用后关闭。
 
 ## 默认分类与重试规则
 
@@ -89,6 +95,7 @@ func main() {
 | 故障                                            | 分类           | 是否重发 | 理由                      |
 | ----------------------------------------------- | -------------- | -------- | ------------------------- |
 | 连接被拒、被重置、不可达                        | `KindNetwork`  | 是       | 对端可能会恢复            |
+| 响应体被截断（`io.ErrUnexpectedEOF`）           | `KindNetwork`  | 是       | 后续响应可能传输完整      |
 | 单次请求超时，未确认请求 context 已结束         | `KindNetwork`  | 是       | 由调用方结合总时限决定    |
 | context 被取消，或响应关联的请求 context 已过期 | `KindCanceled` | 否       | 相同 context 无法继续请求 |
 | DNS 确认域名不存在                              | `KindRequest`  | 否       | 检查域名                  |
@@ -98,33 +105,39 @@ func main() {
 
 **状态码**
 
-| 状态码                 | 分类           | 是否重发                              |
-| ---------------------- | -------------- | ------------------------------------- |
-| 408、425               | `KindClient`   | 是                                    |
-| 429                    | `KindThrottle` | 是，并按 `Retry-After` 要求的时长等待 |
-| 除 501、505 之外的 5xx | `KindUpstream` | 是                                    |
-| 501、505               | `KindUpstream` | 否                                    |
-| 其余 4xx               | `KindClient`   | 否                                    |
-| 小于 400               | —              | 不是故障，`Detect` 返回 nil           |
+| 状态码                   | 分类           | 是否重发                              |
+| ------------------------ | -------------- | ------------------------------------- |
+| 408、425                 | `KindClient`   | 是                                    |
+| 429                      | `KindThrottle` | 是，并按 `Retry-After` 要求的时长等待 |
+| 除去 501、505 的其他 5xx | `KindUpstream` | 是                                    |
+| 501、505                 | `KindUpstream` | 否                                    |
+| 其余 4xx                 | `KindClient`   | 否                                    |
+| 小于 400                 | —              | 不是故障，`Detect` 返回 nil           |
 
-**请求方法。** 默认允许重试 `GET HEAD OPTIONS TRACE PUT DELETE`。其他方法即使收到 `429` 也不会自动重试；确认接口允许重复执行后，可用 `WithRepeatMethods` 替换允许的方法集合。没有请求信息时，分类结果无法替调用方判断接口是否允许重复执行。
+**请求方法。** 默认允许重试 `GET HEAD OPTIONS TRACE PUT DELETE`。其他方法即使收到 `429` 也不会自动重试；确认接口允许重复执行后，可用 `WithRepeatMethods` 替换允许的方法集合。没有请求信息时，分类结果无法替调用方判断接口是否允许重复执行。使用 `io.Reader` 的流式请求体不会自动重试。
 
-**自定义检查可以报出的分类。** `KindBlock`（验证码、WAF、登录跳转）、`KindBusiness`（200 之下的业务失败码）、`KindParse`。内置检测不会产出这些，因为识别它们需要关于对端的专门知识。`Kind` 是开放类型，自己定义一个分类同样能用。
+**自定义检查可以报出的分类。** `KindBlock`（验证码、WAF、登录跳转）、`KindBusiness`（状态码为 200 时的业务失败码）、`KindParse`。内置检测不会产出这些，因为识别它们需要关于对端的专门知识。`Kind` 是开放类型，自己定义一个分类同样能用。
 
 ## 配置
 
+`repeats < 0`、`waitTime < 0` 或 `maxWaitTime < waitTime` 时，`NewDetective` 和 `Setup` 返回 nil 及包含实际配置值的错误；使用结果前须检查错误。`Detective.Setup` 不返回错误，因为策略已在 `NewDetective` 里校验过。
+
 ```go
-client := restyoops.Setup(resty.New(),
-    restyoops.WithAttempts(3),                          // 首次之后再试几次
+client, err := restyoops.Setup(resty.New(),
+    restyoops.WithRepeats(3),                           // 首次之后再发几次
     restyoops.WithWaitTime(100*time.Millisecond, 30*time.Second),
     restyoops.WithStatus(403, restyoops.Again(5*time.Second)),
     restyoops.WithKind(restyoops.KindUpstream, restyoops.Abort()),
     restyoops.WithRepeatMethods("GET", "HEAD", "POST"),
     restyoops.WithFaultAsOops(false),                   // 保持 Resty 形态：500 伴随 nil 的 error 返回
 )
+if err != nil {
+    fmt.Println(err)
+    return
+}
 ```
 
-`Again()` 使用 Resty 的退避算法，`Again(d)` 给出固定等待，`Abort()` 停止重试。有效的 `Retry-After` 与固定等待取较大值，Resty 仍会应用等待下限。明确要求的等待超出 `WithWaitTime` 上限时，`Setup` 停止自动重试，不截短等待；`Detect` 保留原始建议，由业务决定是否延后处理。
+`Again()` 使用 Resty 的退避算法，`Again(d)` 给出固定等待，`Abort()` 停止重试。有效的 `Retry-After` 与固定等待取较大值，Resty 仍会应用等待下限。明确要求的等待超出 `WithWaitTime` 上限时，`Setup` 停止自动重试，不截短等待；`Detect` 保留原始建议，由业务决定是否延后处理，超过 `time.Duration` 表示范围的等待按其最大值表示。
 
 请求取消或 context 结束时直接停止。其他情况依次采用已有的 `*Oops`、自定义检查、单个状态码规则、分类规则、内置判断。新分类还会应用请求方法限制和对端等待要求。
 
@@ -135,7 +148,7 @@ client := restyoops.Setup(resty.New(),
 检查函数接收响应和错误原因。响应可能为 nil 或不完整，读取前应检查对应字段。返回 nil 时继续后续检查；均未报告故障时使用内置检测。
 
 ```go
-client := restyoops.Setup(resty.New(),
+client, err := restyoops.Setup(resty.New(),
     restyoops.WithCheck(func(resp *resty.Response, cause error) *restyoops.Oops {
         if resp == nil || !bytes.Contains(resp.Body(), []byte("captcha")) {
             return nil
@@ -144,11 +157,15 @@ client := restyoops.Setup(resty.New(),
             errors.New("captcha page served"), restyoops.Abort())
     }),
 )
+if err != nil {
+    fmt.Println(err)
+    return
+}
 ```
 
 ## 只分类、不接管重试
 
-`Detect` 回答一次已完成的调用碰到了什么，而不接管重试。它直接接收 resty 调用的返回值，没出问题时返回 nil。
+`Detect` 回答一次已完成的调用碰到的问题，而不接管重试。它直接接收 resty 调用的返回值，没出问题时返回 nil。
 
 ```go
 oops := restyoops.Detect(resty.New().R().Get(endpoint))
@@ -177,7 +194,7 @@ type Oops struct {
 }
 ```
 
-`Oops` 本身就是 error，并且会 unwrap 到 `Cause`，因此 `errors.Is` 和 `errors.As` 都能穿透它。
+错误类型 `Oops` 实现 error 接口，并且会 unwrap 到 `Cause`，因此 `errors.Is` 和 `errors.As` 都能穿透它。
 
 ---
 
@@ -240,13 +257,3 @@ MIT 许可证 - 详见 [LICENSE](LICENSE)。
 **祝你用这个包编程愉快！** 🎉🎉🎉
 
 <!-- TEMPLATE (ZH) CLOSE: STANDARD PROJECT FOOTER -->
-
----
-
-<!-- TEMPLATE (ZH) BEGIN: GITHUB STARS -->
-
-## GitHub 标星点赞
-
-[![Stargazers](https://starchart.cc/yylego/restyoops.svg?variant=adaptive)](https://starchart.cc/yylego/restyoops)
-
-<!-- TEMPLATE (ZH) CLOSE: GITHUB STARS -->

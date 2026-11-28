@@ -9,14 +9,14 @@ import (
 // Option 在对端有默认值无从知晓的特殊要求时，用来调整 Detective
 type Option func(*Detective)
 
-// WithAttempts sets the maximum repeats following the first attempt.
+// WithRepeats sets the repeat count following the first attempt, matching Resty's SetRetryCount
 // Zero means the request goes out once and its verdict stands
 //
-// WithAttempts 设置首次之后还要再试几次
+// WithRepeats 设置首次之后还要再发几次，对应 resty 的 SetRetryCount
 // 设为 0 表示请求只发一次，结果就是最终结果
-func WithAttempts(attempts int) Option {
+func WithRepeats(repeats int) Option {
 	return func(d *Detective) {
-		d.attempts = attempts
+		d.repeats = repeats
 	}
 }
 
@@ -83,9 +83,11 @@ func WithRepeatMethods(methods ...string) Option {
 
 // WithFaultAsOops makes detected response faults return an *Oops error.
 // Disabling it preserves Resty's nil error on HTTP faults.
+// SetDoNotParseResponse skips response checks; use Detect / resp.IsError() to check streamed responses.
 //
 // WithFaultAsOops 决定响应检查发现的故障是否作为 *Oops 错误返回
 // 关掉它就保持 resty 原本的形态，即 500 会伴随 nil 的 error 返回
+// SetDoNotParseResponse 会跳过响应检查；流式模式下需自行用 Detect 或 resp.IsError() 判断故障。
 func WithFaultAsOops(enabled bool) Option {
 	return func(d *Detective) {
 		d.faultAsOops = enabled

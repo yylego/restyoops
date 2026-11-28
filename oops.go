@@ -9,8 +9,8 @@ import (
 // Oops describes a request fault and the advice on repeats.
 // Oops implements error and supports errors.As.
 //
-// Oops 描述一次请求故障：发生了什么，以及再发一次是否有意义
-// Oops 本身就是 error，因此能走通常的错误链路，也能被 errors.As 取出
+// Oops 描述一次请求故障：发生的情况，以及再发一次是否有意义
+// Oops 自身就是 error，因此能走通常的错误链路，也能被 errors.As 取出
 type Oops struct {
 	Kind        Kind          // Nature of the fault // 故障性质
 	StatusCode  int           // HTTP status code, 0 when no response arrived // HTTP 状态码，没拿到响应时为 0
@@ -52,6 +52,12 @@ func (o *Oops) take(rule Rule) {
 	o.Retryable = rule.retryable
 	o.WaitTime = waitTime
 	o.fixedWait = fixed
+}
+
+// waitStated reports if the wait was given: through a Rule (an explicit zero counts), / through a positive WaitTime set on the struct
+// waitStated 判断等待时长是否被明确给出：经 Rule 给出（包括明确的 0），或者直接在结构体上写了正的 WaitTime
+func (o *Oops) waitStated() bool {
+	return o.fixedWait || o.WaitTime > 0
 }
 
 // Error spells out the fault, leading with the pieces needed to locate it

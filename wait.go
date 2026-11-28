@@ -1,6 +1,8 @@
 package restyoops
 
 import (
+	"errors"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -32,16 +34,22 @@ func parseWaitDuration(value string, now time.Time) (time.Duration, bool) {
 		return 0, false
 	}
 
-	seconds, err := strconv.Atoi(value)
+	const maxWait = time.Duration(math.MaxInt64)
+	seconds, err := strconv.ParseUint(value, 10, 64)
 	if err != nil {
+		if errors.Is(err, strconv.ErrRange) && strings.Trim(value, "0123456789") == "" {
+			return maxWait, true
+		}
 		moment, err := http.ParseTime(value)
 		if err != nil {
 			return 0, false
 		}
 		return max(moment.Sub(now), 0), true
 	}
-	if seconds < 0 {
-		return 0, false
+	// Saturate oversized waits instead of wrapping to a brief / negative duration.
+	// 超出表示范围的等待取最大时长，避免溢出后变成短暂或负等待。
+	if seconds > uint64(maxWait/time.Second) {
+		return maxWait, true
 	}
 	return time.Duration(seconds) * time.Second, true
 }

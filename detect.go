@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -30,6 +31,12 @@ func detectCause(cause error) *Oops {
 		return NewOops(KindNetwork, cause, Again())
 	}
 
+	// An incomplete response can succeed on a subsequent attempt.
+	// 响应体传输中断时，后续尝试可能收到完整内容。
+	if errors.Is(cause, io.ErrUnexpectedEOF) {
+		return NewOops(KindNetwork, cause, Again())
+	}
+
 	// Trust could not be established, and no amount of retrying makes a cert trusted
 	// 信任无法建立，重试多少次证书也不会变得可信
 	if isTrustFault(cause) {
@@ -37,9 +44,8 @@ func detectCause(cause error) *Oops {
 	}
 
 	// Missing DNS names need correction; transient lookup faults can resolve.
-	// 域名解析不了。不存在的域名会一直不存在，其它解析故障则可能好转
-	var dnsFault *net.DNSError
-	if errors.As(cause, &dnsFault) {
+	// 域名无法解析。不存在的域名会一直不存在，其它解析故障则可能好转
+	if dnsFault, ok := errors.AsType[*net.DNSError](cause); ok {
 		if dnsFault.IsNotFound {
 			return NewOops(KindRequest, cause, Abort())
 		}
@@ -48,8 +54,7 @@ func detectCause(cause error) *Oops {
 
 	// Connection faults can be transient.
 	// 连接本身失败：被拒、被重置、不可达。对端可能会回来
-	var opFault *net.OpError
-	if errors.As(cause, &opFault) {
+	if _, ok := errors.AsType[*net.OpError](cause); ok {
 		return NewOops(KindNetwork, cause, Again())
 	}
 
@@ -57,8 +62,7 @@ func detectCause(cause error) *Oops {
 	//
 	// net/http 会把所有传输故障包进 url.Error，因此它被有意排在最后
 	// 它携带的部分故障永远不可能成功，那些绝不能再发一次
-	var linkFault *url.Error
-	if errors.As(cause, &linkFault) {
+	if linkFault, ok := errors.AsType[*url.Error](cause); ok {
 		if isRequestFault(linkFault) {
 			return NewOops(KindRequest, cause, Abort())
 		}
@@ -67,8 +71,7 @@ func detectCause(cause error) *Oops {
 
 	// Anything else carrying network semantics counts as a network fault
 	// 其余带网络语义的都算网络故障
-	var netFault net.Error
-	if errors.As(cause, &netFault) {
+	if _, ok := errors.AsType[net.Error](cause); ok {
 		return NewOops(KindNetwork, cause, Again())
 	}
 
@@ -80,24 +83,20 @@ func detectCause(cause error) *Oops {
 // isTrustFault detects certificate and TLS record faults.
 // isTrustFault 判断安全通道是否建立失败
 func isTrustFault(cause error) bool {
-	var certFault *tls.CertificateVerificationError
-	if errors.As(cause, &certFault) {
+	if _, ok := errors.AsType[*tls.CertificateVerificationError](cause); ok {
 		return true
 	}
-	var recordFault tls.RecordHeaderError
-	if errors.As(cause, &recordFault) {
+	if _, ok := errors.AsType[tls.RecordHeaderError](cause); ok {
 		return true
 	}
-	var certTrustFault x509.UnknownAuthorityError
-	if errors.As(cause, &certTrustFault) {
+	if _, ok := errors.AsType[x509.UnknownAuthorityError](cause); ok {
 		return true
 	}
-	var hostnameFault x509.HostnameError
-	if errors.As(cause, &hostnameFault) {
+	if _, ok := errors.AsType[x509.HostnameError](cause); ok {
 		return true
 	}
-	var invalidFault x509.CertificateInvalidError
-	return errors.As(cause, &invalidFault)
+	_, ok := errors.AsType[x509.CertificateInvalidError](cause)
+	return ok
 }
 
 // isRequestFault detects request faults expressed through net/http's fixed messages.
@@ -159,7 +158,7 @@ func detectStatusKind(statusCode int) *Oops {
 		return NewOops(KindUpstream, nil, Again())
 
 	// Remaining 4xx codes default to no repeats.
-	// 本方发出的东西被对端拒绝，而且会一直被拒绝
+	// 发出的请求被对端拒绝，再次发送仍会被拒绝
 	case statusCode >= 400:
 		return NewOops(KindClient, nil, Abort())
 	}

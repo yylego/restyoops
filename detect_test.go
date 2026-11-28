@@ -83,12 +83,13 @@ func TestDetect_ContextStopsRules(t *testing.T) {
 	ctx, stop := context.WithCancel(context.Background())
 	stop()
 	resp := &resty.Response{Request: resty.New().R().SetContext(ctx)}
-	detective := restyoops.NewDetective(
+	detective, err := restyoops.NewDetective(
 		restyoops.WithKind(restyoops.KindCanceled, restyoops.Again()),
 		restyoops.WithCheck(func(*resty.Response, error) *restyoops.Oops {
 			return restyoops.NewOops(restyoops.KindBusiness, nil, restyoops.Again())
 		}),
 	)
+	require.NoError(t, err)
 	for _, item := range []struct {
 		resp  *resty.Response
 		cause error
@@ -112,7 +113,9 @@ func TestDetect_ContextStopsRules(t *testing.T) {
 func TestDetect_RespectsEndpointWait(t *testing.T) {
 	resp := respWith(t, http.StatusTooManyRequests, map[string]string{"Retry-After": "120"})
 	for _, wait := range []time.Duration{time.Second, 3 * time.Minute} {
-		oops := restyoops.NewDetective(restyoops.WithStatus(http.StatusTooManyRequests, restyoops.Again(wait))).Detect(resp, nil)
+		detective, err := restyoops.NewDetective(restyoops.WithStatus(http.StatusTooManyRequests, restyoops.Again(wait)))
+		require.NoError(t, err)
+		oops := detective.Detect(resp, nil)
 		require.Equal(t, max(wait, 2*time.Minute), oops.WaitTime)
 	}
 }

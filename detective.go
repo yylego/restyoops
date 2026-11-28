@@ -3,6 +3,10 @@ package restyoops
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
 	"strings"
 	"time"
 
@@ -21,7 +25,7 @@ type CheckFunc func(resp *resty.Response, cause error) *Oops
 // Detective holds detection rules and can configure a Resty client.
 // Detective 保存一套检测策略，并把它装到 resty 客户端上
 type Detective struct {
-	attempts    int
+	repeats     int
 	waitTime    time.Duration
 	maxWaitTime time.Duration
 	statusRules map[int]Rule
@@ -33,12 +37,33 @@ type Detective struct {
 
 // NewDetective builds a Detective with default fault and repeat rules.
 // Options adapt those rules to the endpoint's contract.
+// Invalid repeat counts / wait bounds return an error.
 //
 // NewDetective 构造使用默认分类与重试规则的 Detective。
 // 具体接口的约定通过 Option 调整。
-func NewDetective(options ...Option) *Detective {
-	detective := &Detective{
-		attempts:    3,
+// 重试次数或等待范围不合法时返回错误。
+func NewDetective(options ...Option) (*Detective, error) {
+	detective := newDetective()
+	for _, option := range options {
+		option(detective)
+	}
+	if detective.repeats < 0 {
+		return nil, fmt.Errorf("restyoops: repeats must be >= 0, got %d", detective.repeats)
+	}
+	if detective.waitTime < 0 {
+		return nil, fmt.Errorf("restyoops: waitTime must be >= 0, got %s", detective.waitTime)
+	}
+	if detective.maxWaitTime < detective.waitTime {
+		return nil, fmt.Errorf("restyoops: maxWaitTime must be >= waitTime (%s), got %s", detective.waitTime, detective.maxWaitTime)
+	}
+	return detective, nil
+}
+
+// newDetective builds the default rules; these fixed values are valid, so no check is needed
+// newDetective 构造默认策略；这些固定值本身合法，因此不经校验
+func newDetective() *Detective {
+	return &Detective{
+		repeats:     3,
 		waitTime:    100 * time.Millisecond,
 		maxWaitTime: 30 * time.Second,
 		statusRules: make(map[int]Rule),
@@ -51,10 +76,6 @@ func NewDetective(options ...Option) *Detective {
 		// 而不是要求每个调用点还得记着再查一次 resp.IsError()
 		faultAsOops: true,
 	}
-	for _, option := range options {
-		option(detective)
-	}
-	return detective
 }
 
 // safeMethods lists HTTP methods with idempotent semantics.
@@ -87,9 +108,8 @@ func (d *Detective) Detect(resp *resty.Response, cause error) *Oops {
 		return d.settle(NewOops(KindCanceled, cause, Abort()), resp)
 	}
 	// Reuse an existing classification.
-	// 上游已经分类过了，沿用那个结论，别再造一个
-	var settled *Oops
-	if cause != nil && errors.As(cause, &settled) {
+	// 上游已经分类过，沿用那个结论，别再造一个
+	if settled, ok := errors.AsType[*Oops](cause); ok {
 		return settled
 	}
 
@@ -150,7 +170,7 @@ func (d *Detective) settle(oops *Oops, resp *resty.Response) *Oops {
 	}
 
 	// Configured waits must respect the endpoint's minimum wait.
-	// 本地配置的等待不能缩短对端要求的最短等待。
+	// 即使本地配置的等待时间更短，也必须满足对端要求的最短等待时间。
 	if oops.Retryable {
 		if waitTime, ok := responseWaitDuration(resp); ok {
 			oops.WaitTime = max(oops.WaitTime, waitTime)
@@ -158,7 +178,7 @@ func (d *Detective) settle(oops *Oops, resp *resty.Response) *Oops {
 		}
 	}
 
-	if oops.Retryable && !d.allowRepeat(oops) {
+	if oops.Retryable && !d.allowRepeat(oops, resp) {
 		oops.Retryable = false
 		oops.WaitTime = 0
 		oops.fixedWait = false
@@ -166,11 +186,19 @@ func (d *Detective) settle(oops *Oops, resp *resty.Response) *Oops {
 	return oops
 }
 
-// allowRepeat checks the configured method set before repeating an operation.
+// allowRepeat checks request streams and the configured method set before repeating an operation.
 //
 // allowRepeat 判断把这个请求再发一次是否安全
-// 安全集合之外的方法可能已经生效了，重复发送会让它生效两次
-func (d *Detective) allowRepeat(oops *Oops) bool {
+// 安全集合之外的方法可能已经生效，重复发送会让它生效两次
+// 流式请求体可能已经读完，不能直接重发。
+func (d *Detective) allowRepeat(oops *Oops, resp *resty.Response) bool {
+	if resp != nil && resp.Request != nil {
+		// Resty reuses one streamed payload on each attempt, so a repeat would send it drained; http.NoBody carries nothing and stays safe
+		// resty 每次尝试复用同一个数据流请求体，重发时它已读空；http.NoBody 不带任何内容，可以重发
+		if stream, ok := resp.Request.Body.(io.Reader); ok && stream != http.NoBody {
+			return false
+		}
+	}
 	if oops.Method == "" {
 		return true
 	}
@@ -182,17 +210,19 @@ func (d *Detective) allowRepeat(oops *Oops) bool {
 
 // Setup configures fault detection and repeats on a Resty client.
 // Resty owns the loop, backoff and attempt count.
+// The rules were checked in NewDetective, so this step always succeeds.
 //
 // Setup 把这套策略装到 resty 客户端上，并把客户端返回以便继续链式调用
-// 重试循环、退避算法和尝试计数 resty 本来就有，这里一概不重造
+// 重试循环、退避算法和尝试计数 resty 原本就有，这里一概不重造
 // 这里补上的是 resty 留给使用方自己决定的那部分判断
+// 策略已在 NewDetective 里校验过，这一步不会失败
 //
 // Invoke once before use. RetryAfter also checks accepted repeats.
 // Existing business loops should use Detect without Setup.
 // 使用前调用一次；即使其他条件允许重试，RetryAfter 仍会检查本包的策略。
 // 业务已有重试循环时，应直接使用 Detect，不调用 Setup。
 func (d *Detective) Setup(client *resty.Client) *resty.Client {
-	client.SetRetryCount(d.attempts)
+	client.SetRetryCount(d.repeats)
 	client.SetRetryWaitTime(d.waitTime)
 	client.SetRetryMaxWaitTime(d.maxWaitTime)
 
@@ -203,7 +233,7 @@ func (d *Detective) Setup(client *resty.Client) *resty.Client {
 		keepOops(resp, oops)
 		// Stop if the stated wait exceeds the budget.
 		// 等待超出预算时停止，避免 Resty 截短等待后提前请求。
-		return oops != nil && oops.Retryable && (!oops.fixedWait || oops.WaitTime <= d.maxWaitTime)
+		return oops != nil && oops.Retryable && (!oops.waitStated() || oops.WaitTime <= d.maxWaitTime)
 	})
 
 	// Request conditions can accept first. The hook retains the cause,
@@ -214,6 +244,11 @@ func (d *Detective) Setup(client *resty.Client) *resty.Client {
 		if takeOops(resp) == nil {
 			keepOops(resp, d.Detect(resp, cause))
 		}
+		if resp != nil && resp.Request != nil && resp.RawResponse != nil {
+			if box, ok := resp.Request.Context().Value(pocketMark{}).(*pocket); ok {
+				box.stream = resp.RawResponse.Body
+			}
+		}
 	})
 
 	client.SetRetryAfter(func(_ *resty.Client, resp *resty.Response) (time.Duration, error) {
@@ -221,13 +256,17 @@ func (d *Detective) Setup(client *resty.Client) *resty.Client {
 		if oops == nil {
 			oops = d.Detect(resp, nil)
 		}
+		// A different condition accepted a repeat, yet this attempt shows no fault. Resty's RetryAfter can veto a repeat
+		// just through an error, so the error here means "no repeat" and reaches the code that sent the request.
+		// 别的重试条件已经放行，但这次尝试本身没有故障。resty 的 RetryAfter 只能靠返回 error 来否决重试，
+		// 所以这里的 error 表示"不重试"，并且会原样交给调用方
 		if oops == nil {
-			return 0, errors.New("restyoops: RETRY DECLINED WITHOUT A CLASSIFIED FAULT")
+			return 0, errors.New("restyoops: repeat declined without a classified fault")
 		}
-		if !oops.Retryable || (oops.fixedWait && oops.WaitTime > d.maxWaitTime) {
+		if !oops.Retryable || (oops.waitStated() && oops.WaitTime > d.maxWaitTime) {
 			return 0, oops
 		}
-		if !oops.fixedWait {
+		if !oops.waitStated() {
 			return 0, nil // Use Resty's backoff. // 使用 Resty 的退避。
 		}
 		if oops.WaitTime <= 0 {
@@ -237,13 +276,41 @@ func (d *Detective) Setup(client *resty.Client) *resty.Client {
 	})
 
 	client.OnBeforeRequest(func(_ *resty.Client, req *resty.Request) error {
+		// Read the preceding attempt's slot before initOops replaces it.
+		// Execution completion clears the pending stream, so a match here comes from a repeat in the same execution.
+		// 先读取上次尝试的记录，再由 initOops 换新；执行结束会清空记录，此处只处理同次执行的重试。
+		if box, ok := req.Context().Value(pocketMark{}).(*pocket); ok && box.stream != nil {
+			if err := box.stream.Close(); err != nil {
+				log.Printf("restyoops: response close: %v", err)
+			}
+			box.stream = nil
+		}
 		initOops(req)
 		return nil
 	})
 
+	// Release the pending reference on each execution exit, without closing the returned stream.
+	// 每条执行结束路径都释放待关闭引用，不关闭交给调用方的响应流。
+	finish := func(req *resty.Request, _ error) {
+		if req == nil {
+			return
+		}
+		if box, ok := req.Context().Value(pocketMark{}).(*pocket); ok {
+			box.stream = nil
+		}
+	}
+	client.OnSuccess(func(_ *resty.Client, resp *resty.Response) {
+		if resp != nil {
+			finish(resp.Request, nil)
+		}
+	})
+	client.OnError(finish)
+	client.OnInvalid(finish)
+	client.OnPanic(finish)
+
 	// Response checks turn detected faults into errors.
 	//
-	// 只靠状态码表达的故障会让 err 为 nil，读起来像成功，习惯上就被跳过了
+	// 只靠状态码表达的故障会让 err 为 nil，读起来像成功，习惯上会被跳过
 	// 把它作为 error 报出来，就把故障放回了这门语言期待它出现的位置
 	if d.faultAsOops {
 		client.OnAfterResponse(func(_ *resty.Client, resp *resty.Response) error {
@@ -262,7 +329,8 @@ func (d *Detective) Setup(client *resty.Client) *resty.Client {
 // pocket 保存当前这一轮的结论，让前后相邻的两个 resty 回调能共用它
 // 把指针放进请求 context 就能一直留着，因为 context 里的值本身不变、变的是它指向的内容
 type pocket struct {
-	oops *Oops
+	oops   *Oops
+	stream io.ReadCloser // Replaced response stream, closed when the next attempt starts // 被替换下来的响应流，下一次尝试开始时关闭
 }
 
 // pocketMark is a private context slot type to avoid collisions.
