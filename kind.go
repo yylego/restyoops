@@ -75,14 +75,14 @@ const (
 	// A custom check interprets the code and decides on repeats.
 	//
 	// KindBusiness 表示 HTTP 说成功、但报文里带着业务失败码
-	// 补救：取决于业务码，因此由检查函数自行决定重试是否有用
+	// 处理：取决于业务码，由检查函数自行决定重试是否有用
 	KindBusiness Kind = "BUSINESS"
 
 	// KindParse means the payload could not be read as expected
 	// Inspect the response format before repeating the request.
 	//
 	// KindParse 表示报文无法按预期解析
-	// 补救：通常停手，因为同样的字节解析结果不会变
+	// 处理：通常停止重试，因为同样的字节解析结果不会变
 	KindParse Kind = "PARSE"
 )
 

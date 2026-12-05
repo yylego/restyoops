@@ -33,11 +33,16 @@ func Doubling(waitTime time.Duration) Growth {
 }
 
 // Incrementing waits the base on the first failure and adds the base on each extra one, saturating at the int64 maximum.
+// A non-positive base gives zero, since multiplying a negative base can wrap past the int64 range.
 // Incrementing 第 1 次失败等基础时长，每多失败一次多等一个基础时长，到 int64 能表示的最大值就停；业内叫线性退避
+// 基础时长不是正数时给 0，因为负数乘上很大的次数会溢出成正数
 func Incrementing(waitTime time.Duration) Growth {
 	return func(failures int) time.Duration {
+		if waitTime <= 0 {
+			return 0
+		}
 		count := time.Duration(max(failures, 1))
-		if waitTime > 0 && waitTime > math.MaxInt64/count {
+		if waitTime > math.MaxInt64/count {
 			return math.MaxInt64
 		}
 		return waitTime * count
@@ -55,9 +60,12 @@ func Constant(waitTime time.Duration) Growth {
 // Backoff computes waits in business-owned loops: the Growth decides how the wait rises with failures,
 // a random spread is added, and the result stays within the ceiling.
 // Resty's built-in loop has its own backoff, set through WithWaitTime; Backoff serves loops that use Detect.
+// A Backoff keeps no state between calls, so goroutines can share one as long as its Growth is stateless too;
+// Doubling, Incrementing and Constant are.
 //
 // Backoff 给业务自己的重试循环算等待时长：等待怎么随失败次数上涨由 Growth 决定，再加一段随机抖动，结果永远不超过上限
 // Resty 内置的重试循环自带退避，用 WithWaitTime 设置；Backoff 服务于使用 Detect 的业务循环
+// Backoff 在两次调用之间不保存状态，只要它的 Growth 也不保存状态，多个协程就可以共用一个；Doubling、Incrementing、Constant 都不保存状态
 type Backoff struct {
 	growth      Growth
 	maxWaitTime time.Duration

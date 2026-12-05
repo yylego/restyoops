@@ -2,6 +2,7 @@ package restyoops_test
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"testing"
 	"time"
@@ -28,6 +29,9 @@ func TestIncrementing(t *testing.T) {
 	// A huge failure count saturates and causes no overflow
 	// 失败次数很大时停在最大值，不会溢出
 	require.Equal(t, time.Duration(math.MaxInt64), restyoops.Incrementing(time.Hour)(math.MaxInt))
+	// A negative base gives zero, even with a huge failure count
+	// 基础时长是负数时给 0，失败次数很大也不会溢出成正数
+	require.Equal(t, time.Duration(0), restyoops.Incrementing(-time.Hour)(math.MaxInt))
 }
 
 func TestConstant(t *testing.T) {
@@ -136,4 +140,27 @@ func TestBackoff_ResolveWaitTime(t *testing.T) {
 		oops := restyoops.NewOops(restyoops.KindUpstream, errors.New("upstream down"), restyoops.Again())
 		require.Equal(t, 40*time.Second, backoff.ResolveWaitTime(oops, 3))
 	})
+}
+
+// A Backoff picks the wait in a business-owned loop: the Growth sets the shape, the ceiling caps it.
+// Backoff 给业务自己的重试循环挑等待时长：Growth 定涨法，上限封顶
+func ExampleNewBackoff() {
+	doubling, err := restyoops.NewBackoff(restyoops.Doubling(10*time.Second), time.Minute, 0)
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	incrementing, err := restyoops.NewBackoff(restyoops.Incrementing(time.Second), 3*time.Second, 0)
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	for failures := 1; failures <= 4; failures++ {
+		fmt.Println(failures, doubling.ComputeWaitTime(failures), incrementing.ComputeWaitTime(failures))
+	}
+	// Output:
+	// 1 10s 1s
+	// 2 20s 2s
+	// 3 40s 3s
+	// 4 1m0s 3s
 }

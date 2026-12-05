@@ -54,7 +54,7 @@ func (o *Oops) take(rule Rule) {
 	o.fixedWait = fixed
 }
 
-// waitStated reports if the wait was given: through a Rule (an explicit zero counts), / through a positive WaitTime set on the struct
+// waitStated reports if the wait was given: through a Rule (an explicit zero counts), and also through a positive WaitTime set on the struct
 // waitStated 判断等待时长是否被明确给出：经 Rule 给出（包括明确的 0），或者直接在结构体上写了正的 WaitTime
 func (o *Oops) waitStated() bool {
 	return o.fixedWait || o.WaitTime > 0
