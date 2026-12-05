@@ -180,10 +180,10 @@ if oops != nil {
 
 ## 业务循环的等待时长
 
-`Backoff` 给业务自己的重试循环算等待时长。`ComputeWaitTime(failures)` 在第 1 次失败时等基础时长，每多失败一次翻一倍，再加上不超过抖动幅度的随机时长，结果永远不超过上限。`ResolveWaitTime(oops, failures)` 在对端明确给了等待（如 `Retry-After`）时用它并卡在上限之内，没给就按 `ComputeWaitTime` 计算。出现负数、上限小于基础时长、抖动幅度大于上限时，`NewBackoff` 返回错误。
+`Backoff` 给业务自己的重试循环算等待时长。等待怎么随连续失败次数上涨由 `Growth` 决定：`Doubling(d)` 从 `d` 起每次翻倍（指数退避），`Incrementing(d)` 每失败一次多等 `d`（线性退避），`Constant(d)` 一直等 `d`，也可以传自定义的 `func(failures int) time.Duration`。`ComputeWaitTime(failures)` 取 `Growth` 的结果，再加上不超过抖动幅度的随机时长，结果永远不超过上限。`ResolveWaitTime(oops, failures)` 在对端明确给了等待（如 `Retry-After`）时用它并卡在上限之内，没给就按 `ComputeWaitTime` 计算。没给 `Growth`、出现负数、抖动幅度大于上限时，`NewBackoff` 返回错误。
 
 ```go
-backoff, err := restyoops.NewBackoff(10*time.Second, 30*time.Minute, 10*time.Second)
+backoff, err := restyoops.NewBackoff(restyoops.Doubling(10*time.Second), 30*time.Minute, 10*time.Second)
 if err != nil {
     return nil, err
 }

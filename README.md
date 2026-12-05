@@ -180,10 +180,10 @@ An existing `*Oops` is returned as is unless the request context has ended.
 
 ## Waits in Business Loops
 
-`Backoff` computes the wait in a business-owned loop. `ComputeWaitTime(failures)` waits the base on the first failure and doubles it on each extra one, then adds a random amount up to the spread; the result stays within the ceiling. `ResolveWaitTime(oops, failures)` takes the wait the endpoint states (as in `Retry-After`), capped at the ceiling, and falls back to `ComputeWaitTime` otherwise. `NewBackoff` rejects negative values, a ceiling below the base, and a spread above the ceiling.
+`Backoff` computes the wait in a business-owned loop. A `Growth` decides how the wait rises with consecutive failures: `Doubling(d)` doubles from `d`, `Incrementing(d)` adds `d` on each failure, `Constant(d)` keeps `d`, and a custom `func(failures int) time.Duration` works too. `ComputeWaitTime(failures)` takes the `Growth` result and adds a random amount up to the spread; the result stays within the ceiling. `ResolveWaitTime(oops, failures)` takes the wait the endpoint states (as in `Retry-After`), capped at the ceiling, and falls back to `ComputeWaitTime` otherwise. `NewBackoff` rejects a missing `Growth`, negative values, and a spread above the ceiling.
 
 ```go
-backoff, err := restyoops.NewBackoff(10*time.Second, 30*time.Minute, 10*time.Second)
+backoff, err := restyoops.NewBackoff(restyoops.Doubling(10*time.Second), 30*time.Minute, 10*time.Second)
 if err != nil {
     return nil, err
 }
