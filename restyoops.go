@@ -1,8 +1,8 @@
 // Package restyoops classifies request faults and advises on repeats and waits.
-// Detect supports business-owned loops; Setup configures Resty's built-in loop.
+// Detect and Backoff support business-owned loops; Setup configures Resty's built-in loop.
 //
 // restyoops 对请求故障分类，并给出是否重试及等待多久的建议。
-// Detect 供业务自己的重试循环使用；Setup 配置 Resty 内置的重试循环和响应检查。
+// Detect 和 Backoff 供业务自己的重试循环使用；Setup 配置 Resty 内置的重试循环和响应检查。
 package restyoops
 
 import (

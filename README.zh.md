@@ -43,7 +43,7 @@ Resty 提供重试循环、退避算法和尝试计数。restyoops 补充故障�
 
 第三行的成因：配置重试条件后，Resty 按顺序检查，遇到第一个 true 就重试；全部返回 false 时停止。因此，条件只判断 HTTP 状态码时，可能漏掉传输故障。
 
-使用 `Detect` 对请求结果分类；使用 `Setup` 配置 Resty 的重试循环与响应检查。
+使用 `Detect` 对请求结果分类，业务自己的重试循环再配合 `Backoff` 算等待时长；使用 `Setup` 配置 Resty 的重试循环与响应检查。
 
 ## 安装
 
@@ -177,6 +177,33 @@ if oops != nil {
 业务已有重试循环时使用此模式，不再调用 `Setup`，并确认 Resty 客户端未开启另一层重试。业务负责次数、总时限和可取消的等待；`Retryable` 是建议，不表示重试一定成功。`WaitTimeOf` 可区分未指定等待与明确指定零等待。没有请求信息时，业务还需要检查自身 context。
 
 已有的 `*Oops` 通常直接返回；请求 context 已结束时会改为停止结论。
+
+## 业务循环的等待时长
+
+`Backoff` 给业务自己的重试循环算等待时长。`ComputeWaitTime(failures)` 在第 1 次失败时等基础时长，每多失败一次翻一倍，再加上不超过抖动幅度的随机时长，结果永远不超过上限。`ResolveWaitTime(oops, failures)` 在对端明确给了等待（如 `Retry-After`）时用它并卡在上限之内，没给就按 `ComputeWaitTime` 计算。出现负数、上限小于基础时长、抖动幅度大于上限时，`NewBackoff` 返回错误。
+
+```go
+backoff, err := restyoops.NewBackoff(10*time.Second, 30*time.Minute, 10*time.Second)
+if err != nil {
+    return nil, err
+}
+
+for failures := 1; ; failures++ {
+    resp, err := client.R().SetContext(ctx).Get(endpoint)
+    oops := restyoops.Detect(resp, err)
+    if oops == nil {
+        return resp, nil
+    }
+    if !oops.Retryable {
+        return nil, oops
+    }
+    select {
+    case <-ctx.Done():
+        return nil, ctx.Err()
+    case <-time.After(backoff.ResolveWaitTime(oops, failures)):
+    }
+}
+```
 
 ## Oops 结构
 

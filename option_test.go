@@ -7,63 +7,101 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/go-resty/resty/v2"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/yylego/restyoops"
 )
 
-// TestOption_StatusOutranksKind lets a rule pinned to one status code overrule its kind
-// TestOption_StatusOutranksKind 让针对单个状态码的规则压过其所属分类
-func TestOption_StatusOutranksKind(t *testing.T) {
-	endpoint, count := serveStatus(t, http.StatusForbidden, nil)
+// TestWithStatus_OutranksKind lets a rule pinned to one status code overrule its kind
+// TestWithStatus_OutranksKind 让针对单个状态码的规则压过其所属分类
+func TestWithStatus_OutranksKind(t *testing.T) {
+	t.Run("case-1", func(t *testing.T) {
+		// With default rules a 403 goes out once
+		// 默认规则下 403 只发一次
+		var hits atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusForbidden)
+		}))
+		defer server.Close()
 
-	plain, err := restyoops.Setup(resty.New(), quick()...)
-	require.NoError(t, err)
-	_, cause := plain.R().Get(endpoint)
-	require.Error(t, cause)
-	t.Logf("默认下 403 被访问 %d 次", count.hits.Load())
-	require.Equal(t, int32(1), count.hits.Load())
+		client, err := restyoops.Setup(resty.New(),
+			restyoops.WithRepeats(3),
+			restyoops.WithWaitTime(time.Millisecond, time.Second),
+		)
+		require.NoError(t, err)
+		_, cause := client.R().Get(server.URL)
+		require.Error(t, cause)
+		require.Equal(t, int32(1), hits.Load())
+	})
 
-	// An endpoint contract can define a transient 403 response during startup.
-	// 对端在预热期间返回 403 时值得再给一次机会，这跟单纯的拒绝不同
-	count.hits.Store(0)
-	patient, err := restyoops.Setup(resty.New(), quick(
-		restyoops.WithStatus(http.StatusForbidden, restyoops.Again(time.Millisecond)),
-	)...)
-	require.NoError(t, err)
-	_, cause = patient.R().Get(endpoint)
-	require.Error(t, cause)
-	t.Logf("改规则后 403 被访问 %d 次", count.hits.Load())
-	require.Equal(t, int32(4), count.hits.Load())
+	t.Run("case-2", func(t *testing.T) {
+		// An endpoint can return 403 while warming up; that case deserves a second chance, unlike a firm rejection
+		// 对端在预热期间返回 403 时值得再给一次机会，这跟单纯的拒绝不同
+		var hits atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hits.Add(1)
+			w.WriteHeader(http.StatusForbidden)
+		}))
+		defer server.Close()
+
+		client, err := restyoops.Setup(resty.New(),
+			restyoops.WithRepeats(3),
+			restyoops.WithWaitTime(time.Millisecond, time.Second),
+			restyoops.WithStatus(http.StatusForbidden, restyoops.Again(time.Millisecond)),
+		)
+		require.NoError(t, err)
+		_, cause := client.R().Get(server.URL)
+		require.Error(t, cause)
+		require.Equal(t, int32(4), hits.Load())
+	})
 }
 
-// TestOption_KindCoversWholeGroup decides a whole kind of fault in one stroke
-// TestOption_KindCoversWholeGroup 一笔决定一整类故障
-func TestOption_KindCoversWholeGroup(t *testing.T) {
-	endpoint, count := serveStatus(t, http.StatusBadGateway, nil)
+// TestWithKind_CoversWholeGroup decides a whole kind of fault in one stroke
+// TestWithKind_CoversWholeGroup 一笔决定一整类故障
+func TestWithKind_CoversWholeGroup(t *testing.T) {
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer server.Close()
 
-	client, err := restyoops.Setup(resty.New(), quick(
+	client, err := restyoops.Setup(resty.New(),
+		restyoops.WithRepeats(3),
+		restyoops.WithWaitTime(time.Millisecond, time.Second),
 		restyoops.WithKind(restyoops.KindUpstream, restyoops.Abort()),
-	)...)
+	)
 	require.NoError(t, err)
-	_, cause := client.R().Get(endpoint)
+	_, cause := client.R().Get(server.URL)
 	require.Error(t, cause)
 
-	t.Logf("整类叫停后 502 被访问 %d 次", count.hits.Load())
-	require.Equal(t, int32(1), count.hits.Load())
+	require.Equal(t, int32(1), hits.Load())
 }
 
-// TestOption_CheckSeesPayload detects a captcha despite HTTP 200.
+// TestWithCheck_SeesPayload detects a captcha despite HTTP 200.
 //
-// TestOption_CheckSeesPayload 发现状态码掩盖住的故障，这正是检查函数存在的理由
+// TestWithCheck_SeesPayload 发现状态码掩盖住的故障，这正是检查函数存在的理由
 // 对端返回状态码为 200 的验证码页面时，任何只看状态码的判断都会当成成功
-func TestOption_CheckSeesPayload(t *testing.T) {
-	endpoint, count := serveCaptcha(t)
+func TestWithCheck_SeesPayload(t *testing.T) {
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusOK)
+		_, err := w.Write([]byte(`<html><body>please solve the captcha</body></html>`))
+		assert.NoError(t, err)
+	}))
+	defer server.Close()
 
-	client, err := restyoops.Setup(resty.New(), quick(
+	client, err := restyoops.Setup(resty.New(),
+		restyoops.WithRepeats(3),
+		restyoops.WithWaitTime(time.Millisecond, time.Second),
 		restyoops.WithCheck(func(resp *resty.Response, _ error) *restyoops.Oops {
 			if resp == nil || resp.RawResponse == nil {
 				return nil
@@ -74,29 +112,33 @@ func TestOption_CheckSeesPayload(t *testing.T) {
 			return restyoops.NewOops(restyoops.KindBlock,
 				errors.New("captcha page served"), restyoops.Abort())
 		}),
-	)...)
+	)
 
 	require.NoError(t, err)
-	resp, cause := client.R().Get(endpoint)
+	_, cause := client.R().Get(server.URL)
 	require.Error(t, cause, "200 之下的验证码页面也要被认出来")
 
 	var oops *restyoops.Oops
 	require.True(t, errors.As(cause, &oops))
-	t.Logf("状态码 %d 之下认出了：%v", resp.StatusCode(), cause)
 	require.Equal(t, restyoops.KindBlock, oops.Kind)
 	require.Equal(t, http.StatusOK, oops.StatusCode)
 	require.False(t, oops.Retryable)
-	require.Equal(t, int32(1), count.hits.Load(), "叫停之后不该再敲对端")
+	require.Equal(t, int32(1), hits.Load(), "叫停之后不该再敲对端")
 }
 
-// TestOption_CheckCanSeeHeaders inspects response metadata in a custom check.
+// TestWithCheck_SeesHeaders inspects response metadata in a custom check.
 //
-// TestOption_CheckCanSeeHeaders 证明检查函数能看到整个响应，包括头
-// 旧的签名只传了内容类型和报文，把携带答案的那些头挡在了外面
-func TestOption_CheckCanSeeHeaders(t *testing.T) {
-	endpoint, _ := serveStatus(t, http.StatusOK, map[string]string{"X-Quota-State": "drained"})
+// TestWithCheck_SeesHeaders 证明检查函数能看到整个响应，包括响应头
+func TestWithCheck_SeesHeaders(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-Quota-State", "drained")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
 
-	client, err := restyoops.Setup(resty.New(), quick(
+	client, err := restyoops.Setup(resty.New(),
+		restyoops.WithRepeats(3),
+		restyoops.WithWaitTime(time.Millisecond, time.Second),
 		restyoops.WithCheck(func(resp *resty.Response, _ error) *restyoops.Oops {
 			if resp == nil || resp.Header().Get("X-Quota-State") != "drained" {
 				return nil
@@ -104,73 +146,93 @@ func TestOption_CheckCanSeeHeaders(t *testing.T) {
 			return restyoops.NewOops(restyoops.KindBusiness,
 				errors.New("quota drained"), restyoops.Abort())
 		}),
-	)...)
+	)
 
 	require.NoError(t, err)
-	_, cause := client.R().Get(endpoint)
-	require.Error(t, cause)
-	t.Logf("从响应头认出了：%v", cause)
-}
-
-// TestOption_CustomKind accepts endpoint-specific kinds.
-//
-// TestOption_CustomKind 接受本包从未听说过的分类
-// 旧的写法对自己清单之外的任何分类都直接朝调用方 panic
-func TestOption_CustomKind(t *testing.T) {
-	const kindCustom = restyoops.Kind("CUSTOM")
-
-	endpoint, count := serveStatus(t, http.StatusOK, nil)
-	client, err := restyoops.Setup(resty.New(), quick(
-		restyoops.WithCheck(func(_ *resty.Response, _ error) *restyoops.Oops {
-			return restyoops.NewOops(kindCustom, errors.New("resource not available"),
-				restyoops.Again(time.Millisecond))
-		}),
-	)...)
-
-	require.NoError(t, err)
-	_, cause := client.R().Get(endpoint)
+	_, cause := client.R().Get(server.URL)
 	require.Error(t, cause)
 
 	var oops *restyoops.Oops
 	require.True(t, errors.As(cause, &oops))
-	t.Logf("自定义分类 %s 正常工作，重发 %d 次", oops.Kind, count.hits.Load()-1)
-	require.Equal(t, kindCustom, oops.Kind)
-	require.Equal(t, int32(4), count.hits.Load())
+	require.Equal(t, restyoops.KindBusiness, oops.Kind)
 }
 
-// TestOption_StatedZeroSurvives distinguishes zero from an unspecified wait.
+// TestWithCheck_CustomKind accepts endpoint-specific kinds.
 //
-// TestOption_StatedZeroSurvives 把"故意写 0"和"没写"区分开
-// 旧的写法把明确写下的 0 读作"没设置"，然后悄悄换成了自己的默认值，
-// 于是想要最短等待的调用方根本没有办法把这件事表达出来
-func TestOption_StatedZeroSurvives(t *testing.T) {
-	resp := respWith(t, http.StatusInternalServerError, nil)
+// TestWithCheck_CustomKind 接受内置清单之外的分类，自定义分类同样走完重试流程
+func TestWithCheck_CustomKind(t *testing.T) {
+	const kindCustom = restyoops.Kind("CUSTOM")
 
-	statedDetective, err := restyoops.NewDetective(
-		restyoops.WithStatus(http.StatusInternalServerError, restyoops.Again(0)),
-	)
-	require.NoError(t, err)
-	stated := statedDetective.Detect(resp, nil)
-	waitTime, given := restyoops.WaitTimeOf(stated)
-	t.Logf("明确写 0：waitTime=%v 明确给出=%v", waitTime, given)
-	require.True(t, given, "明确写下的 0 必须被保留成'已给出'")
-	require.Equal(t, time.Duration(0), waitTime)
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
 
-	absentDetective, err := restyoops.NewDetective(
-		restyoops.WithStatus(http.StatusInternalServerError, restyoops.Again()),
+	client, err := restyoops.Setup(resty.New(),
+		restyoops.WithRepeats(3),
+		restyoops.WithWaitTime(time.Millisecond, time.Second),
+		restyoops.WithCheck(func(_ *resty.Response, _ error) *restyoops.Oops {
+			return restyoops.NewOops(kindCustom, errors.New("resource not available"),
+				restyoops.Again(time.Millisecond))
+		}),
 	)
+
 	require.NoError(t, err)
-	absent := absentDetective.Detect(resp, nil)
-	waitTime, given = restyoops.WaitTimeOf(absent)
-	t.Logf("没写时长：waitTime=%v 明确给出=%v", waitTime, given)
-	require.False(t, given, "没写时长应当交给退避算法")
-	require.Equal(t, time.Duration(0), waitTime)
+	_, cause := client.R().Get(server.URL)
+	require.Error(t, cause)
+
+	var oops *restyoops.Oops
+	require.True(t, errors.As(cause, &oops))
+	require.Equal(t, kindCustom, oops.Kind)
+	require.Equal(t, int32(4), hits.Load())
 }
 
-// TestOption_StatedWaitStaysFlat checks fixed waits across attempts.
-// TestOption_StatedWaitStaysFlat 让给定的等待时长保持不变，而不是每次尝试都增长
-func TestOption_StatedWaitStaysFlat(t *testing.T) {
-	endpoint, count := serveStatus(t, http.StatusInternalServerError, nil)
+// TestAgain_StatedZeroSurvives distinguishes zero from an unspecified wait.
+//
+// TestAgain_StatedZeroSurvives 把"故意写 0"和"没写"区分开
+// 明确写下的 0 表示要最短等待，不能被当成没设置、换成默认值
+func TestAgain_StatedZeroSurvives(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+
+	t.Run("case-1", func(t *testing.T) {
+		// An explicit zero counts as stated
+		// 明确写下的 0 算已给出
+		detective, err := restyoops.NewDetective(
+			restyoops.WithStatus(http.StatusInternalServerError, restyoops.Again(0)),
+		)
+		require.NoError(t, err)
+		waitTime, given := restyoops.WaitTimeOf(detective.Detect(resty.New().R().Get(server.URL)))
+		require.True(t, given)
+		require.Equal(t, time.Duration(0), waitTime)
+	})
+
+	t.Run("case-2", func(t *testing.T) {
+		// No duration leaves the wait to backoff
+		// 没写时长，交给退避算法
+		detective, err := restyoops.NewDetective(
+			restyoops.WithStatus(http.StatusInternalServerError, restyoops.Again()),
+		)
+		require.NoError(t, err)
+		waitTime, given := restyoops.WaitTimeOf(detective.Detect(resty.New().R().Get(server.URL)))
+		require.False(t, given)
+		require.Equal(t, time.Duration(0), waitTime)
+	})
+}
+
+// TestAgain_StatedWaitStaysFlat checks fixed waits across attempts.
+// TestAgain_StatedWaitStaysFlat 让给定的等待时长保持不变，而不是每次尝试都增长
+func TestAgain_StatedWaitStaysFlat(t *testing.T) {
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
 
 	client, err := restyoops.Setup(resty.New(),
 		restyoops.WithRepeats(3),
@@ -180,28 +242,31 @@ func TestOption_StatedWaitStaysFlat(t *testing.T) {
 
 	require.NoError(t, err)
 	since := time.Now()
-	_, cause := client.R().Get(endpoint)
+	_, cause := client.R().Get(server.URL)
 	elapsed := time.Since(since)
 	require.Error(t, cause)
 
-	t.Logf("固定等待 20ms 重试 3 次，共耗时 %v，访问 %d 次", elapsed.Round(time.Millisecond), count.hits.Load())
-	require.Equal(t, int32(4), count.hits.Load())
+	require.Equal(t, int32(4), hits.Load())
 	require.GreaterOrEqual(t, elapsed, 60*time.Millisecond, "三次等待都该真的等到")
 	require.Less(t, elapsed, 500*time.Millisecond, "给定时长不该随尝试次数增长")
 }
 
-// TestOption_NoRepeats sends the request once and lets its verdict stand
-// TestOption_NoRepeats 只发一次请求，结果就是最终结果
-func TestOption_NoRepeats(t *testing.T) {
-	endpoint, count := serveStatus(t, http.StatusInternalServerError, nil)
+// TestWithRepeats_Zero sends the request once and lets its verdict stand
+// TestWithRepeats_Zero 只发一次请求，结果就是最终结果
+func TestWithRepeats_Zero(t *testing.T) {
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
 
 	client, err := restyoops.Setup(resty.New(), restyoops.WithRepeats(0))
 	require.NoError(t, err)
-	_, cause := client.R().Get(endpoint)
+	_, cause := client.R().Get(server.URL)
 	require.Error(t, cause)
 
-	t.Logf("不重试时被访问 %d 次", count.hits.Load())
-	require.Equal(t, int32(1), count.hits.Load())
+	require.Equal(t, int32(1), hits.Load())
 }
 
 // Custom checks interpret endpoint-specific response content.

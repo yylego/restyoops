@@ -43,7 +43,7 @@ The following cases describe Resty v2.17.2's built-in decisions:
 
 Resty checks conditions in sequence and repeats at the first true result. With no match, it stops. A condition that checks HTTP status alone can thus miss transport faults.
 
-Use `Detect` to inspect outcomes; use `Setup` to configure Resty's loop and response checks.
+Use `Detect` to inspect outcomes, with `Backoff` to time the waits in business loops; use `Setup` to configure Resty's loop and response checks.
 
 ## Installation
 
@@ -177,6 +177,33 @@ if oops != nil {
 Use this mode with business-owned loops. Omit `Setup` and disable Resty's repeats. Business code owns counts, time budgets and cancelable waits. `Retryable` is advice, not a promise of success. `WaitTimeOf` distinguishes an absent wait from a stated zero. Without request metadata, business code must also check its context.
 
 An existing `*Oops` is returned as is unless the request context has ended.
+
+## Waits in Business Loops
+
+`Backoff` computes the wait in a business-owned loop. `ComputeWaitTime(failures)` waits the base on the first failure and doubles it on each extra one, then adds a random amount up to the spread; the result stays within the ceiling. `ResolveWaitTime(oops, failures)` takes the wait the endpoint states (as in `Retry-After`), capped at the ceiling, and falls back to `ComputeWaitTime` otherwise. `NewBackoff` rejects negative values, a ceiling below the base, and a spread above the ceiling.
+
+```go
+backoff, err := restyoops.NewBackoff(10*time.Second, 30*time.Minute, 10*time.Second)
+if err != nil {
+    return nil, err
+}
+
+for failures := 1; ; failures++ {
+    resp, err := client.R().SetContext(ctx).Get(endpoint)
+    oops := restyoops.Detect(resp, err)
+    if oops == nil {
+        return resp, nil
+    }
+    if !oops.Retryable {
+        return nil, oops
+    }
+    select {
+    case <-ctx.Done():
+        return nil, ctx.Err()
+    case <-time.After(backoff.ResolveWaitTime(oops, failures)):
+    }
+}
+```
 
 ## Oops
 
